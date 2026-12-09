@@ -1,4 +1,4 @@
-"""Generate a public research explorer. No API key or raw author data is published."""
+"""Generate a public research explorer. No API key or raw author data is published here."""
 import csv
 import datetime as dt
 import json

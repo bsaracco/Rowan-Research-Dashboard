@@ -1,4 +1,4 @@
-"""Generate a public research explorer. No API key or raw author data is published here."""
+"""Generate a public research explorer. No API key or raw author data is published."""
 import csv
 import datetime as dt
 import json
@@ -10,8 +10,17 @@ from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 from urllib.error import HTTPError, URLError
 from decimal import Decimal, InvalidOperation
+from collections import defaultdict
+from statistics import mean
 
 ROWAN = 'I44265643'
+COOPER = 'I4210157085'
+CMSRU = 'I4210089330'
+COOPER_HOSPITAL = 'I2800704349'
+VIRTUA = 'I4210148970'
+ROOTS = [(ROWAN,'Rowan University (all indexed works)'), (COOPER,'Cooper (all indexed works)'), (VIRTUA,'Virtua Health (all indexed works)')]
+COMBINED = 'Rowan + Cooper (combined, deduplicated)'
+ALL = 'Rowan + Cooper + Virtua (deduplicated)'
 MIN_YEAR = 2013
 AGREEMENT_START_YEAR = 2024
 BASE = 'https://api.openalex.org/'
@@ -39,103 +48,194 @@ def fetch(endpoint, params):
 def doi_key(value):
     return re.sub(r'^(https?://(dx\.)?doi\.org/|doi:\s*)', '', (value or '').strip(), flags=re.I).lower()
 
-def read_agreements(path):
-    # Only publicly approved records. Blank amount = covered, value unknown.
-    data = {}
+def issn_key(value):
+    return re.sub(r"[\s-]", "", str(value or "")).upper()
+
+def read_journals(path):
+    # A row represents an eligible print or electronic ISSN for a stated period.
+    index = {}
     if not path.exists():
-        return data
+        return index
     with path.open(encoding='utf-8-sig', newline='') as f:
         reader = csv.DictReader(f)
-        if not {'doi','publisher','apc_avoided_usd'}.issubset(reader.fieldnames or []):
-            raise SystemExit('agreements.csv needs doi,publisher,apc_avoided_usd headers')
+        if not {'issn','publisher'}.issubset(reader.fieldnames or []):
+            raise SystemExit('eligible_journals.csv requires issn,publisher headers')
         for row in reader:
-            doi = doi_key(row['doi'])
-            if not doi.startswith('10.') or '/' not in doi or doi in data:
-                raise SystemExit('Invalid or duplicate DOI in agreements.csv')
-            raw = row['apc_avoided_usd'].strip()
+            key = issn_key(row['issn'])
+            publisher = (row['publisher'] or '').strip()
             try:
-                amount = Decimal(raw) if raw else None
-                if amount is not None and (not amount.is_finite() or amount < 0):
-                    raise ValueError()
-            except (InvalidOperation, ValueError):
-                raise SystemExit('Invalid APC amount in agreements.csv; use nonnegative USD or blank') from None
-            data[doi] = (row['publisher'].strip() or 'Unspecified', float(amount) if amount is not None else None)
-    return data
+                start = int(row.get('start_year') or AGREEMENT_START_YEAR)
+                end = int(row.get('end_year') or 9999)
+            except ValueError:
+                raise SystemExit('Invalid year in eligible_journals.csv') from None
+            statuses = set((row.get('oa_status') or 'hybrid|gold').lower().replace(' ', '').split('|'))
+            if not re.fullmatch(r'[0-9]{7}[0-9X]', key) or not publisher or start > end or not statuses <= {'gold','hybrid'}:
+                raise SystemExit('Invalid eligible journal row; check ISSN, publisher, years and OA status')
+            index.setdefault(key, []).append((publisher,start,end,statuses))
+    return index
+
+def institution_ids(authorship):
+    ids = set()
+    for i in authorship.get('institutions') or []:
+        ids.update(str(x).rsplit('/',1)[-1] for x in ([i.get('id')] + (i.get('lineage') or [])) if x)
+    return ids
+
+def candidate(w, journals):
+    year = w['publication_year']
+    oa = w.get('open_access') or {}
+    status = oa.get('oa_status')
+    if year < AGREEMENT_START_YEAR or status not in ('gold','hybrid') or not oa.get('is_oa'):
+        return None
+    if w.get('type') not in ('article','review'):
+        return None
+    if not any(a.get('is_corresponding') is True and institution_ids(a) & {ROWAN,COOPER,CMSRU,COOPER_HOSPITAL}
+               for a in w.get('authorships') or []):
+        return None
+    source = (w.get('primary_location') or {}).get('source') or {}
+    if source.get('type') != 'journal':
+        return None
+    keys = {issn_key(x) for x in (source.get('issn') or []) + [source.get('issn_l')] if x}
+    publishers = {p for k in keys for p,start,end,statuses in journals.get(k,[]) if start <= year <= end and status in statuses}
+    if len(publishers) != 1:
+        return None
+    raw = (w.get('apc_list') or {}).get('value_usd')
+    try:
+        price = Decimal(str(raw))
+        amount = float(price) if price.is_finite() and 0 <= price < Decimal('1000000') else None
+    except (InvalidOperation, ValueError):
+        amount = None
+    journal = issn_key(source.get('issn_l')) or (source.get('id') or next(iter(sorted(keys))))
+    return next(iter(publishers)), amount, journal, status
+
+SCHOOL_PATTERNS = {
+    'CMSRU (identified affiliations)': r'cooper medical school|\bcmsru\b',
+    'RVSOM (identified affiliations)': r'school of osteopathic medicine|\b(?:rvsom|rowansom)\b',
+    'Veterinary medicine (identified affiliations)': r'shreiber school|school of veterinary medicine',
+    'Virtua Health College of Medicine & Life Sciences': r'virtua health college of medicine',
+    'Translational Biomedical Engineering & Sciences': r'school of translational biomedical engineering',
+    'Nursing & Health Professions': r'(?:school|college) of nursing (?:and|&) health professions|salva school of nursing',
+    'Graduate School of Biomedical Sciences': r'graduate school of biomedical sciences|\browan.gsbs\b',
+    'College of Engineering': r'henry m\.? rowan college of engineering|rowan college of engineering|college of engineering',
+    'College of Science & Mathematics': r'college of science (?:and|&) mathematics',
+    'Rohrer College of Business': r'rohrer college of business',
+    'College of Education': r'college of education',
+    'Ric Edelman College (identified affiliations)': r'ric edelman college|college of communication (?:and|&) creative arts|college of humanities (?:and|&) social sciences',
+    'College of Performing Arts': r'college of performing arts',
+    'School of Earth & Environment': r'school of earth (?:and|&) environment',
+    'University Libraries': r'rowan university libraries|rowan university library|campbell library|cmsru library|rowan.virtua som library',
+}
 
 def units(work):
     flags = set()
+    has_rowan = False
+    has_school = False
     for a in work.get('authorships') or []:
-        institutions = a.get('institutions') or []
-        strings = ' '.join(a.get('raw_affiliation_strings') or []).lower()
-        names = ' '.join(i.get('display_name','') for i in institutions).lower()
-        text = strings + ' ' + names
-        if 'cooper medical school' in text or re.search(r'\bcmsru\b', text):
+        ids = institution_ids(a)
+        if CMSRU in ids:
             flags.add('CMSRU (identified affiliations)')
-        if ('rowan' in text and 'osteopathic medicine' in text) or re.search(r'\b(rvsom|rowansom)\b', text):
-            flags.add('RVSOM (identified affiliations)')
-        if 'shreiber school' in text or ('rowan' in text and 'school of veterinary medicine' in text):
-            flags.add('Veterinary medicine (identified affiliations)')
-    return sorted(flags) or ['Other / school not identified']
+            has_school = True
+        if COOPER_HOSPITAL in ids:
+            flags.add('Cooper University Hospital')
+        # Restrict school matching to affiliation strings that explicitly name Rowan
+        # or its distinctive school name. Avoid assigning an external coauthor's college.
+        for raw in a.get('raw_affiliation_strings') or []:
+            text = raw.lower()
+            if not re.search(r'\browan\b|cooper medical school|\bcmsru\b|\brvsom\b|\browansom\b', text):
+                continue
+            has_rowan = True
+            for label, pattern in SCHOOL_PATTERNS.items():
+                if re.search(pattern,text):
+                    flags.add(label)
+                    has_school = True
+        has_rowan |= bool(ids & {ROWAN,CMSRU})
+    if has_rowan and not has_school:
+        flags.add('Rowan / school not identified')
+    return sorted(flags)
 
-def record(w, agreements):
+def record(w, match, membership):
     topic = w.get('primary_topic') or {}
     names = [(topic.get(k) or {}).get('display_name') or 'Unclassified' for k in ('domain','field','subfield')]
     names.append(topic.get('display_name') or 'Unclassified')
     oa = bool((w.get('open_access') or {}).get('is_oa'))
-    agreement = agreements.get(doi_key(w.get('doi'))) if w['publication_year'] >= AGREEMENT_START_YEAR else None
-    return [w['publication_year'], units(w), *names, oa, w.get('cited_by_count') or 0,
-            agreement[0] if agreement else None, agreement[1] if agreement else None]
+    return [w['publication_year'], sorted(set(units(w)) | set(membership)), *names, oa, w.get('cited_by_count') or 0,
+            *(match if match else (None,None,None,None))]
 
-def collect(agreements):
-    cursor = '*'
-    seen = set()
-    rows = []
-    matched = set()
-    total = None
-    while cursor:
-        params = {'filter': f'authorships.institutions.lineage:{ROWAN},from_publication_date:{MIN_YEAR}-01-01,to_publication_date:{dt.date.today().isoformat()}',
-                  'select': 'id,doi,publication_year,authorships,primary_topic,open_access,cited_by_count',
-                  'per_page':100, 'cursor':cursor}
-        data = fetch('works', params)
-        if total is None:
-            total = data['meta']['count']
-            print(f'OpenAlex reports {total:,} works to retrieve.', flush=True)
-        page = data['results']
-        if not page:
-            break
-        for w in page:
-            if w['id'] in seen:
-                continue
-            seen.add(w['id'])
-            doi = doi_key(w.get('doi'))
-            if doi in agreements and w['publication_year'] >= AGREEMENT_START_YEAR:
-                if doi in matched:
-                    # Do not count one confirmed waiver twice across duplicate DOI records.
-                    rows.append(record(w, {}))
+def collect(journals):
+    # Separate retrievals preserve the original Rowan scope and include Cooper-only works.
+    # Merge overlapping records by OpenAlex work ID before calculating any totals.
+    rows = {}
+    for inst,label in ROOTS:
+        cursor = '*'
+        seen = set()
+        total = None
+        while cursor:
+            params = {'filter': f'authorships.institutions.lineage:{inst},from_publication_date:{MIN_YEAR}-01-01,to_publication_date:{dt.date.today().isoformat()}',
+                      'select': 'id,doi,publication_year,authorships,primary_topic,open_access,cited_by_count,primary_location,apc_list,type',
+                      'per_page':100, 'cursor':cursor}
+            data = fetch('works', params)
+            if total is None:
+                total = data['meta']['count']
+                print(f'{label}: {total:,} works reported.', flush=True)
+            page = data['results']
+            if not page:
+                break
+            for w in page:
+                wid = w['id']
+                if wid in seen:
                     continue
-                matched.add(doi)
-            rows.append(record(w, agreements))
-        next_cursor = data['meta'].get('next_cursor')
-        if next_cursor == cursor:
-            raise SystemExit('Repeated OpenAlex cursor; refresh stopped.')
-        cursor = next_cursor
-        if len(rows) % 1000 == 0:
-            print(f'Retrieved {len(rows):,} works.', flush=True)
-        time.sleep(.12)
-    if not rows or (total and len(rows) < total * .98):
-        raise SystemExit('Unexpectedly incomplete dataset; refusing to deploy.')
-    return rows, len(agreements)-len(matched)
+                seen.add(wid)
+                if wid in rows:
+                    rows[wid][0][1] = sorted(set(rows[wid][0][1]) | {label})
+                else:
+                    match = candidate(w, journals)
+                    rows[wid] = (record(w, match, [label]), doi_key(w.get('doi')) or wid)
+            nxt = data['meta'].get('next_cursor')
+            if nxt == cursor:
+                raise SystemExit('Repeated OpenAlex cursor; refresh stopped.')
+            cursor = nxt
+            time.sleep(.12)
+        if not seen or (total and len(seen) < total * .98):
+            raise SystemExit('Unexpectedly incomplete dataset; refusing to deploy.')
+    # Do not double-count a matched DOI in the combined agreement estimate.
+    matched = set()
+    for row,key in rows.values():
+        if row[8] is not None:
+            if key in matched:
+                row[8:12] = [None,None,None,None]
+            else:
+                matched.add(key)
+    return estimate_missing_apcs([row for row,key in rows.values()])
+
+
+def estimate_missing_apcs(rows):
+    """Impute once across the whole snapshot; filtering never changes an estimate.
+    Index 9: observed or imputed USD value; 10: journal; 11: OA model.
+    Use only observed nonnegative prices, never recursively reuse estimates.
+    """
+    by_journal, by_publisher, by_model = defaultdict(list), defaultdict(list), defaultdict(list)
+    for r in rows:
+        if r[8] is not None and r[9] is not None:
+            by_journal[(r[10],r[11])].append(r[9])
+            by_publisher[(r[8],r[11])].append(r[9])
+            by_model[r[11]].append(r[9])
+    for r in rows:
+        if r[8] is None or r[9] is not None:
+            continue
+        values = (by_journal[(r[10],r[11])] or by_publisher[(r[8],r[11])] or by_model[r[11]])
+        if values:
+            r[9] = round(mean(values), 2)
+    return rows
 
 HTML = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Rowan Research Explorer</title><style>
-:root{font-family:system-ui,sans-serif;color:#282326;background:#faf8f5}*{box-sizing:border-box}body{margin:0}header{background:#571c1f;color:white;padding:28px max(20px,calc((100% - 1120px)/2));border-bottom:5px solid #ffcc33}header a{color:#ffdf70}h1{margin:10px 0 4px;font-size:clamp(24px,4vw,36px)}main{max-width:1160px;margin:auto;padding:24px 20px}h2{font-size:20px}p{line-height:1.55}.filters,.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin:18px 0}label,.metric{display:block;background:white;padding:14px;border:1px solid #e3dcd5;border-radius:9px}select{display:block;width:100%;margin-top:8px;padding:8px;font:inherit;border:1px solid #938980;border-radius:4px;background:white}.metric strong{display:block;font-size:25px;margin-top:8px;color:#571c1f}.muted{color:#625b55;font-size:14px}.table-wrap{overflow-x:auto;background:white;border:1px solid #e3dcd5;border-radius:9px}table{border-collapse:collapse;width:100%;font-size:14px}th,td{text-align:right;padding:11px;border-bottom:1px solid #eee7df}th:first-child,td:first-child{text-align:left}th{background:#f1ece6}button{font:inherit;cursor:pointer;color:#571c1f;background:white;border:1px solid #ad9189;padding:8px 12px;border-radius:5px}.bar{height:5px;background:#a67536;margin-top:5px}.panel{background:white;border:1px solid #e3dcd5;border-radius:9px;padding:18px;margin:20px 0}.trendrow{display:grid;grid-template-columns:80px 1fr 85px;align-items:center;gap:12px;margin:8px 0;font-size:14px}.track{height:18px;background:#f1ece6;border-radius:4px;overflow:hidden}.fill{height:100%;background:#795044}.era{background:#b58a39}.summary{display:flex;flex-wrap:wrap;gap:18px;margin:12px 0}.summary>div{flex:1;min-width:180px}.summary strong{display:block;color:#571c1f;font-size:23px}.section-note{font-size:13px;color:#625b55}footer{border-top:1px solid #ddd;margin-top:28px;padding-top:10px} </style></head><body><header><a href="./">← Original research dashboard</a><h1>Rowan Research Explorer</h1><div>Scholarly output, open access and publishing agreement impact by academic discipline</div></header><main><p class="muted" id="updated"></p><div class="filters"><label>Institution / school<select id="unit"></select></label><label>From year<select id="from"></select></label><label>Through year<select id="to"></select></label><label>Domain<select id="domain"></select></label><label>Field<select id="field"></select></label><label>Subfield<select id="subfield"></select></label><label>Topic<select id="topic"></select></label><label>Group results by<select id="group"><option value="3">Field</option><option value="2">Domain</option><option value="4">Subfield</option><option value="5">Topic</option><option value="0">Year</option><option value="8">Agreement publisher (confirmed)</option></select></label></div><button id="reset">Reset filters</button><div class="metrics" id="metrics" aria-live="polite"></div><section class="panel"><h2>Open access over time</h2><p class="muted">Annual share of indexed works published openly or otherwise available open access. Gold bars identify the agreement reporting era (2024 onward).</p><div class="summary" id="era-summary"></div><div id="oa-trend"></div><p class="section-note">Comparison is descriptive, not a causal estimate of agreement impact. The current publication year is incomplete. All figures follow the filters above.</p></section><section class="panel" id="agreement-panel" hidden><h2>Publishing agreement impact since 2024</h2><p class="muted">Publisher-confirmed works and estimated APC costs avoided, within the selected filters.</p><div id="agreement-metrics" class="metrics"></div><h3>Annual estimated APC costs avoided</h3><div id="apc-trend"></div><h3>Cumulative estimated APC costs avoided</h3><div id="apc-cumulative"></div><p class="section-note">Cumulative amounts start with the first selected year in the reporting era. Only matched, confirmed publications with supplied APC values contribute. A missing amount is not zero. These are not net institutional savings.</p></section><p id="agreement-note" class="muted" hidden>Publishing agreement impact reporting (2024 onward) will be added when verified data are available.</p><h2 id="tabletitle">Research by field</h2><div class="table-wrap"><table><thead><tr><th>Group</th><th>Works</th><th>OA %</th><th>Citations</th><th class="agreement-only">Agreement works</th><th class="agreement-only">Estimated APCs avoided</th></tr></thead><tbody id="table"></tbody></table></div><footer><h2>About the data</h2><p>Source: <a href="https://openalex.org/">OpenAlex</a>. Works from 2013 onward with an affiliation in Rowan University's institutional lineage. Each OpenAlex work is counted once in the university total. School views use identifiable affiliation text and may overlap or omit works; the unidentified category is not a Glassboro-only count. Topics use the primary OpenAlex classification. Works include all indexed publication types; citations are cumulative, not field-normalized.</p><p>Agreement impact reporting begins in publication year 2024, reflecting the start of meaningful article activity rather than the contractual start date of every agreement. Earlier works are excluded from agreement metrics. Agreement metrics use only approved publisher-confirmed DOI records supplied to this project. Dollar values are known APC charges avoided in USD, not net institutional savings. Blank amounts are excluded from the sum; a missing or incomplete agreement dataset is not evidence of zero coverage. School-level agreement metrics reflect work affiliations, not the verified school of the corresponding author, and may overlap. No agreement eligibility or payments are inferred from OA status. Agreement totals cover only DOI records matched to the Rowan OpenAlex dataset.</p><p class="muted">Independent prototype. Institutional affiliation and citation data may be incomplete.</p></footer></main><script id="data" type="application/json">__DATA__</script><script>
-'use strict';const data=JSON.parse(document.getElementById('data').textContent), rows=data.rows,$=id=>document.getElementById(id), fmt=n=>n.toLocaleString('en-US'),money=n=>n.toLocaleString('en-US',{style:'currency',currency:'USD',maximumFractionDigits:0}), distinct=x=>[...new Set(x)].sort((a,b)=>String(a).localeCompare(String(b)));const ids=['domain','field','subfield','topic'];const units=['Rowan University (all indexed works)','CMSRU (identified affiliations)','RVSOM (identified affiliations)','Veterinary medicine (identified affiliations)','Other / school not identified'];
+:root{font-family:system-ui,sans-serif;color:#282326;background:#faf8f5}*{box-sizing:border-box}body{margin:0}header{background:#57150B;color:white;padding:28px max(20px,calc((100% - 1120px)/2));border-bottom:5px solid #FFCC00}header a{color:#ffdf70}h1{margin:10px 0 4px;font-size:clamp(24px,4vw,36px)}main{max-width:1160px;margin:auto;padding:24px 20px}h2{font-size:20px}p{line-height:1.55}.filters,.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin:18px 0}label,.metric{display:block;background:white;padding:14px;border:1px solid #e3dcd5;border-radius:9px}select{display:block;width:100%;margin-top:8px;padding:8px;font:inherit;border:1px solid #938980;border-radius:4px;background:white}.metric strong{display:block;font-size:25px;margin-top:8px;color:#57150B}.muted{color:#625b55;font-size:14px}.table-wrap{overflow-x:auto;background:white;border:1px solid #e3dcd5;border-radius:9px}table{border-collapse:collapse;width:100%;font-size:14px}th,td{text-align:right;padding:11px;border-bottom:1px solid #eee7df}th:first-child,td:first-child{text-align:left}th{background:#f1ece6}button{font:inherit;cursor:pointer;color:#57150B;background:white;border:1px solid #ad9189;padding:8px 12px;border-radius:5px}.bar{height:5px;background:#a67536;margin-top:5px}.panel{background:white;border:1px solid #e3dcd5;border-radius:9px;padding:18px;margin:20px 0}.trendrow{display:grid;grid-template-columns:80px 1fr 85px;align-items:center;gap:12px;margin:8px 0;font-size:14px}.track{height:18px;background:#f1ece6;border-radius:4px;overflow:hidden}.fill{height:100%;background:#795044}.era{background:#b58a39}.summary{display:flex;flex-wrap:wrap;gap:18px;margin:12px 0}.summary>div{flex:1;min-width:180px}.summary strong{display:block;color:#57150B;font-size:23px}.section-note{font-size:13px;color:#625b55}[hidden]{display:none!important}.impact-hero{background:#57150B;border-radius:8px;color:white;text-align:center;padding:26px 16px}.impact-hero h2{margin:0;font-size:clamp(18px,3vw,23px)}.impact-hero .amount{display:block;color:#FFCC00;font-size:clamp(35px,7vw,66px);font-weight:750;line-height:1.15;margin:14px 0 5px;font-variant-numeric:tabular-nums}.impact-hero p{margin:4px 0}.impact-stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;text-align:center;margin:18px 0}.impact-stats strong{display:block;font-size:26px;color:#57150B}.impact-stats span{font-size:14px;color:#625b55}.impact-panel .trendrow{grid-template-columns:55px minmax(30px,1fr) minmax(85px,auto)}details{margin:14px 0}summary{cursor:pointer;font-weight:600}footer{border-top:1px solid #ddd;margin-top:28px;padding-top:10px} .brand-logo{display:block;max-width:min(240px,100%);height:auto;max-height:80px;object-fit:contain;object-position:left center;margin-bottom:12px} </style></head><body><header>__LOGO__<a href="./">← Original research dashboard</a><h1>Rowan Research Explorer</h1><div>Scholarly output, open access and publishing agreement impact by academic discipline · Independent prototype</div></header><main><p class="muted" id="updated"></p><div class="filters"><label>Institution / school<select id="unit"></select></label><label>From year<select id="from"></select></label><label>Through year<select id="to"></select></label><label>Domain<select id="domain"></select></label><label>Field<select id="field"></select></label><label>Subfield<select id="subfield"></select></label><label>Topic<select id="topic"></select></label><label>Group results by<select id="group"><option value="3">Field</option><option value="2">Domain</option><option value="4">Subfield</option><option value="5">Topic</option><option value="0">Year</option><option value="8">Agreement publisher (estimated)</option></select></label></div><button id="reset">Reset filters</button><div class="metrics" id="metrics" aria-live="polite"></div><section class="panel impact-panel" id="agreement-panel" hidden><div class="impact-hero"><h2>Open Access Publishing Agreement Impact</h2><p id="impact-period">Rowan &amp; Cooper research since 2024</p><strong id="impact-amount" class="amount" aria-live="polite"></strong><p>Estimated potential APC costs avoided</p></div><div class="impact-stats"><div><strong id="impact-articles"></strong><span>Potentially supported articles</span></div><div><strong id="impact-journals"></strong><span>Journals represented</span></div></div><h3>Estimated savings by year</h3><div id="apc-trend"></div><p class="section-note">Estimates use eligible journal lists, corresponding-author affiliations, open access status and published or average APC prices. Agreement participation is not verified; figures are not net institutional savings.</p><p id="unpriced-note" class="section-note" hidden></p><p class="section-note"><a href="#methodology" id="methodology-link">View methodology</a> · Figures reflect the selected filters.</p></section><p id="agreement-note" class="muted" hidden>Publishing agreement impact reporting (2024 onward) will appear when covered journal lists are supplied.</p><section class="panel"><h2>Open access over time</h2><p class="muted">Annual share of indexed works published openly or otherwise available open access. Gold bars identify the agreement reporting era (2024 onward).</p><div class="summary" id="era-summary"></div><div id="oa-trend"></div><p class="section-note">Comparison is descriptive, not a causal estimate of agreement impact. The current publication year is incomplete. All figures follow the filters above.</p></section><h2 id="tabletitle">Research by field</h2><div class="table-wrap"><table><thead><tr><th>Group</th><th>Works</th><th>OA %</th><th>Citations</th><th class="agreement-only">Potentially supported works</th><th class="agreement-only">Estimated potential APC costs avoided</th></tr></thead><tbody id="table"></tbody></table></div><footer><h2>About the data</h2><p>Source: <a href="https://openalex.org/">OpenAlex</a>. Works from 2013 onward in the Rowan, Cooper or Virtua institutional lineages. The combined views deduplicate OpenAlex work IDs. Rowan, Cooper and Virtua views include each respective institutional lineage, including indexed children. The Rowan + Cooper view excludes Virtua-only works; the all-institutions view includes them. Virtua-only corresponding authors are not eligible for the agreement estimate. School views use explicit Rowan-linked affiliation text or available OpenAlex identifiers and may overlap or omit works; the unidentified category is not a Glassboro-only count. Topics use the primary OpenAlex classification. Works include all indexed publication types; citations are cumulative, not field-normalized.</p><details id="methodology"><summary>Publishing agreement impact methodology</summary><p>Agreement impact reporting begins in publication year 2024, reflecting the start of meaningful article activity rather than the contractual start date of every agreement. Earlier works are excluded from agreement metrics. Estimates require a corresponding author matched to Rowan or Cooper (including CMSRU and Cooper University Hospital), a journal ISSN on the supplied list, a matching publication year and Gold or Hybrid OA status, and an OpenAlex article or review type. Green and Bronze OA are excluded; no APC savings are assigned to explicitly zero-price articles. Gold records without prices may include no-fee journals. APC values use OpenAlex list prices in USD, including explicit zero-dollar prices. For missing prices, the mean of observed prices is used in this order: same journal and OA model; same agreement publisher and OA model; all potentially supported articles with the same OA model. Means are calculated once across the full snapshot, not recalculated by filters. If no comparable observed price exists, the publication is counted but no dollar value is assigned. Estimated amounts represent potential author publishing charges avoided, not verified payments or net institutional savings. Journal rows without dates are assumed covered since 2024 for this prototype. Publication year is a proxy for acceptance date. Caps, actual payment source, publisher-specific author and article eligibility, discounts and historical title-list changes are not verified. This may overestimate or underestimate actual coverage. School and partner views may overlap; affiliation views include all work authors, not just corresponding authors. A Virtua collaboration can therefore appear in a filtered agreement result only if a Rowan or Cooper corresponding author qualifies. Future utilization reports can verify these estimates.</p></details><p class="muted">Independent prototype. Institutional affiliation and citation data may be incomplete.</p></footer></main><script id="data" type="application/json">__DATA__</script><script>
+'use strict';const data=JSON.parse(document.getElementById('data').textContent), rows=data.rows,$=id=>document.getElementById(id), fmt=n=>n.toLocaleString('en-US'),money=n=>n.toLocaleString('en-US',{style:'currency',currency:'USD',maximumFractionDigits:0}), distinct=x=>[...new Set(x)].sort((a,b)=>String(a).localeCompare(String(b)));const ids=['domain','field','subfield','topic'];const units=data.units;const allUnit=data.allUnit;const coreRoots=data.coreRoots;
 function options(id,values,all=true,initial){const el=$(id),old=initial??el.value;el.replaceChildren();if(all)el.add(new Option('All',''));for(const v of values)el.add(new Option(v,v));if([...el.options].some(o=>o.value===old))el.value=old;}
-options('unit',units,false,units[0]);const years=distinct(rows.map(r=>r[0]));options('from',years,false,String(years[0]));options('to',years,false,String(years.at(-1)));$('updated').textContent=`OpenAlex snapshot: ${data.updated} · ${fmt(rows.length)} unique works · ${data.agreementRecords?fmt(data.agreementRecords)+' approved agreement DOI records; '+fmt(data.unmatched)+' unmatched or outside reporting period':'Publishing agreement data forthcoming'}`;
-function base(r){return ($('unit').value===units[0]||r[1].includes($('unit').value))&&r[0]>=Number($('from').value)&&r[0]<=Number($('to').value)}
+options('unit',units,false,units[0]);const years=distinct(rows.map(r=>r[0]));options('from',years,false,String(years[0]));options('to',years,false,String(years.at(-1)));$('updated').textContent=`OpenAlex snapshot: ${data.updated} · ${fmt(rows.length)} unique works across all included institutions · ${data.journalISSNs?'Publishing agreement estimates available':'Covered journal lists forthcoming'}`;
+function base(r){return ($('unit').value===allUnit||($('unit').value===units[0]?coreRoots.some(v=>r[1].includes(v)):r[1].includes($('unit').value)))&&r[0]>=Number($('from').value)&&r[0]<=Number($('to').value)}
 function stats(rs){return rs.reduce((s,r)=>{s.n++;s.oa+=Number(r[6]);s.cit+=r[7];if(r[8]!==null){s.ag++;if(r[9]!==null){s.known++;s.apc+=r[9]}}return s},{n:0,oa:0,cit:0,ag:0,known:0,apc:0})}
 function node(tag,text){const el=document.createElement(tag);el.textContent=text;return el}
 const startYear=data.agreementStartYear;
-const available=data.agreementRecords>data.unmatched;
+const available=data.journalISSNs>0;
 if(!available) $('group').querySelector('option[value="8"]').remove();
 function metric(parent,label,value){const d=node('div',label);d.className='metric';d.append(node('strong',value));parent.append(d)}
 function ratio(s){return s.n?`${(100*s.oa/s.n).toFixed(1)}%`:'—'}
@@ -150,11 +250,12 @@ function render(){
  trend($('oa-trend'),annual.map(t=>({year:t.year,value:100*t.oa/t.n})),100,v=>v.toFixed(1)+'%');
  $('agreement-note').hidden=available;$('agreement-panel').hidden=!av;
  document.querySelectorAll('.agreement-only').forEach(el=>el.hidden=!av);
- $('agreement-metrics').replaceChildren();if(av){metric($('agreement-metrics'),'Confirmed agreement works',fmt(s.ag));metric($('agreement-metrics'),'Estimated APC costs avoided',s.known?money(s.apc):'Not available');metric($('agreement-metrics'),'Covered works with known APC',fmt(s.known));const a=annual.filter(t=>t.year>=startYear);trend($('apc-trend'),a.map(t=>({year:t.year,value:t.known?t.apc:null})),Math.max(1,...a.map(t=>t.apc)),money);let cumulative=0,known=0;const series=a.map(t=>{cumulative+=t.apc;known+=t.known;return {year:t.year,value:known?cumulative:null}});trend($('apc-cumulative'),series,Math.max(1,cumulative),money)}
+ if(av){const matches=rs.filter(r=>r[8]!==null);$('impact-amount').textContent=s.known?money(s.apc):(s.ag?'Not available':'$0');$('impact-articles').textContent=fmt(s.ag);$('impact-journals').textContent=fmt(new Set(matches.map(r=>r[10]).filter(Boolean)).size);const from=Math.max(startYear,Number($('from').value)),to=Number($('to').value);$('impact-period').textContent=`${$('unit').value===units[0]?'Rowan & Cooper research':$('unit').value} · ${from===to?from:from+'–'+to}`;const a=annual.filter(t=>t.year>=startYear);trend($('apc-trend'),a.map(t=>({year:t.year,value:t.known?t.apc:(t.ag?null:0)})),Math.max(1,...a.map(t=>t.apc)),money);$('unpriced-note').hidden=s.ag===s.known;$('unpriced-note').textContent=`${fmt(s.ag-s.known)} potentially supported articles lack comparable APC prices and are not included in the financial total.`}
+
  if(!av&&$('group').value==='8')$('group').value='3';const g=Number($('group').value),groups=new Map();for(const r of rs){if(g===8&&r[8]===null)continue;const k=r[g];if(!groups.has(k))groups.set(k,[]);groups.get(k).push(r)}
  const sorted=[...groups].map(([k,v])=>[k,stats(v)]).sort((a,b)=>g===0?b[0]-a[0]:b[1].n-a[1].n);$('tabletitle').textContent='Research by '+$('group').selectedOptions[0].text.toLowerCase();$('table').replaceChildren();for(const [k,t] of sorted){const tr=document.createElement('tr');for(const v of [k,fmt(t.n),ratio(t),fmt(t.cit),fmt(t.ag),t.known?money(t.apc):'—'].slice(0,av?6:4))tr.append(node('td',v));$('table').append(tr)}if(!sorted.length){const tr=document.createElement('tr'),td=node('td','No matching records.');td.colSpan=av?6:4;tr.append(td);$('table').append(tr)}
 }
-for(const id of ['unit','from','to','group',...ids])$(id).addEventListener('change',()=>{const i=ids.indexOf(id);if(i>=0)ids.slice(i+1).forEach(x=>$(x).value='');render()});$('reset').addEventListener('click',()=>{$('unit').value=units[0];$('from').value=years[0];$('to').value=years.at(-1);ids.forEach(id=>$(id).value='');$('group').value='3';render()});render();</script></body></html>'''
+for(const id of ['unit','from','to','group',...ids])$(id).addEventListener('change',()=>{const i=ids.indexOf(id);if(i>=0)ids.slice(i+1).forEach(x=>$(x).value='');render()});$('reset').addEventListener('click',()=>{$('unit').value=units[0];$('from').value=years[0];$('to').value=years.at(-1);ids.forEach(id=>$(id).value='');$('group').value='3';render()});$('methodology-link').addEventListener('click',()=>{$('methodology').open=true});render();</script></body></html>'''
 
 def link_explorer():
     homepage = Path('_site/index.html')
@@ -164,8 +265,9 @@ def link_explorer():
     html = homepage.read_text(encoding='utf-8')
     if 'id="rowan-explorer-link"' in html:
         return
+    logo = logo_markup()
     nav = ('<nav id="rowan-explorer-link" aria-label="Research explorer" '
-           'style="background:#571c1f;padding:10px 20px;text-align:right;position:relative;z-index:10">'
+           'style="background:#57150B;padding:10px 20px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;position:relative;z-index:10">' + (logo or '<span style="color:white;font:600 15px system-ui">Rowan Research Dashboard · Independent prototype</span>') +
            '<a href="./research-explorer.html" style="color:#ffdf70;font:600 15px system-ui,sans-serif;'
            'text-decoration:underline">Explore research by academic discipline &rarr;</a></nav>')
     html, count = re.subn(r"<body\b[^>]*>", lambda m: m.group(0) + nav, html, count=1, flags=re.I)
@@ -176,16 +278,29 @@ def link_explorer():
         print('Could not locate homepage body; explorer remains directly accessible.')
 
 
+def logo_markup():
+    # Use only a locally uploaded, approved web logo (light/reversed for dark brown).
+    # A plain-text header remains usable if the asset has not yet been provided.
+    for ext in ('svg','png','webp'):
+        path = Path('_site/assets/rowan-logo.' + ext)
+        if path.is_file():
+            return ('<img class="brand-logo" src="./assets/rowan-logo.' + ext +
+                    '" alt="Rowan University" style="display:block;max-width:min(240px,100%);max-height:80px;width:auto;height:auto">')
+    return ''
+
 def main():
-    agreements = read_agreements(Path('agreements.csv'))
-    rows, unmatched = collect(agreements)
+    journals = read_journals(Path('eligible_journals.csv'))
+    rows = collect(journals)
     payload = json.dumps({'updated':dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d UTC'), 'rows':rows,
-                          'agreementRecords':len(agreements),'unmatched':unmatched,'agreementStartYear':AGREEMENT_START_YEAR}, ensure_ascii=True, separators=(',',':')).replace('<','\\u003c')
+                          'journalISSNs':len(journals),'agreementStartYear':AGREEMENT_START_YEAR,
+                          'units':[COMBINED, ALL, *[label for _,label in ROOTS], 'Cooper University Hospital', *SCHOOL_PATTERNS, 'Rowan / school not identified'],
+                          'allUnit':ALL,'coreRoots':[label for _,label in ROOTS[:2]]}, ensure_ascii=True, separators=(',',':')).replace('<','\\u003c')
     output = Path('_site/research-explorer.html')
     output.parent.mkdir(exist_ok=True)
-    output.write_text(HTML.replace('__DATA__',payload),encoding='utf-8')
+    output.write_text(HTML.replace('__LOGO__',logo_markup()).replace('__DATA__',payload),encoding='utf-8')
     link_explorer()
-    print(f'Generated explorer: {len(rows):,} unique works; {unmatched} unmatched agreement records.')
+    Path('_site/eligible_journals.csv').unlink(missing_ok=True)
+    print(f'Generated explorer: {len(rows):,} unique works; {sum(r[8] is not None for r in rows):,} potential agreement matches.')
 
 if __name__ == '__main__':
     main()
